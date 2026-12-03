@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { newestFirst } from "./benchmark-areas.js";
 
 /** `read` changes nothing; `destructive` deletes data that cannot be restored. */
 export type Kind = "read" | "write" | "destructive";
@@ -652,7 +653,7 @@ export const TOOLS = [
     name: "add_library",
     title: "Add library",
     description:
-      "Add a library to the teamspace from a repository, website, llms.txt or OpenAPI URL. The parse takes minutes: then call get_library with the library id from the answer and `wait: true`. A private repository needs the GitHub, GitLab or Bitbucket account connected in the dashboard. Confluence, Notion and file uploads are added in the dashboard.",
+      "Add a library to the teamspace from a repository, website, llms.txt or OpenAPI URL. The parse takes minutes: then call get_library with the library id from the answer and `wait: true`. A source Context7 already has as a public library answers `alreadyAvailable: true` with its id: read it with get_library, there is nothing to add. A private repository needs the GitHub, GitLab or Bitbucket account connected in the dashboard. Confluence, Notion and file uploads are added in the dashboard.",
     kind: "write",
     args: {
       source: z
@@ -755,7 +756,7 @@ export const TOOLS = [
     name: "manage_library_versions",
     title: "Manage library versions",
     description:
-      "Add or remove a version of a library: a tag or branch of a repository, or a docs URL of a website. Any public library takes new versions; only the owning teamspace removes them. After `add`, call get_library with `wait: true`. `remove` needs `confirm` set to the version name, after the user confirms.",
+      "Add or remove a version of a library: a tag or branch of a repository, or a docs URL of a website. Context7 adds the versions of the most popular public libraries itself, so they take no new versions here. Only the owning teamspace removes a version. After `add`, call get_library with `wait: true`. `remove` needs `confirm` set to the version name, after the user confirms.",
     actions: { add: "write", remove: "destructive" },
     args: {
       library_id: libraryId,
@@ -848,7 +849,7 @@ export const TOOLS = [
     name: "get_library_suggestions",
     title: "Get library suggestions",
     description:
-      "Get the suggestions for a library the teamspace owns: questions its docs answered badly in Context7's benchmark, with what to add and the doc files to change. Use them to improve the docs in the repository. For a Docs7 site, its library id is in docs7_get_site.",
+      "Get the suggestions for a library the teamspace owns: gaps Context7's benchmark found in its docs, each with what to add, its benchmark score and the doc files to change. Use them to improve the docs in the repository. For a Docs7 site, its library id is in docs7_get_site.",
     kind: "read",
     untrusted: true,
     args: { library_id: libraryId },
@@ -859,7 +860,7 @@ export const TOOLS = [
     console: "read",
     title: "Get library benchmarks",
     description:
-      "Get the benchmark of a library the teamspace owns: score statistics and the graded questions (real questions asked about the library, each with the score its docs earned and the grader's explanation). Lowest scores first by default: these are the questions the docs fail. get_library_suggestions gives the fixes Context7 proposes for them.",
+      "Get the benchmark of a library the teamspace owns: score statistics and the graded answers, each with its date, score and the grader's points per criterion. The questions are Context7 users' queries and are not returned. Lowest scores first by default; `newest` gives the latest graded answers first. get_library_suggestions gives the gaps to fix.",
     kind: "read",
     untrusted: true,
     args: {
@@ -871,14 +872,17 @@ export const TOOLS = [
         .min(1)
         .max(100)
         .optional()
-        .describe("Questions to return. Default 20."),
+        .describe("Graded answers to return. Default 20."),
     },
     run: async ({ teamspace, library_id, order = "lowest", limit = 20 }, api) => {
       const { stats, benchmarks = [] } = (await api.get(
         `${lib(teamspace, library_id)}/benchmarks`
-      )) as { stats?: unknown; benchmarks?: { score: number }[] };
+      )) as { stats?: unknown; benchmarks?: { score: number; benchmarkDate?: string }[] };
+      // Sorted here for both orders: the API's own order is not part of its contract.
       const sorted =
-        order === "lowest" ? [...benchmarks].sort((a, b) => a.score - b.score) : benchmarks;
+        order === "lowest"
+          ? [...benchmarks].sort((a, b) => a.score - b.score)
+          : newestFirst(benchmarks);
       return { stats, benchmarks: sorted.slice(0, limit) };
     },
   }),
@@ -1313,6 +1317,13 @@ export const TOOLS = [
         .describe("Path on the custom domain. Required for proxy routing."),
       custom_domain_routing: z.enum(["dns", "proxy"]).optional(),
       context7_index: z.boolean().optional().describe("Also index the site in Context7."),
+      setup_id: z
+        .string()
+        .regex(/^[a-z0-9]{8,32}$/)
+        .optional()
+        .describe(
+          "The setup ID the Docs7 Add page put in the user's prompt. Pass it when the prompt gives one: the page follows the new site with it."
+        ),
     },
     run: async (args, api) => {
       const created = (await api.post(`${ts(args.teamspace)}/sites`, {
@@ -1324,6 +1335,7 @@ export const TOOLS = [
         customDomainPath: args.custom_domain_path,
         customDomainRouting: args.custom_domain_routing,
         context7Index: args.context7_index,
+        setupId: args.setup_id,
       })) as { data?: Record<string, unknown>; deploymentId?: unknown };
       return { site: siteDetails(data(created)), deploymentId: created?.deploymentId ?? null };
     },

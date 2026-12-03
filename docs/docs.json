@@ -11,12 +11,32 @@
   },
   "redirects": [
     {
+      "source": "/howto/research-preview",
+      "destination": "/howto/experimental-tools"
+    },
+    {
       "source": "/enterprise/azure-apim",
+      "destination": "/enterprise/enterprise-managed-auth/entra-apim"
+    },
+    {
+      "source": "/enterprise/enterprise-managed-auth/entra-sso",
       "destination": "/enterprise/enterprise-managed-auth/entra"
     },
     {
       "source": "/agentic-tools/overview",
       "destination": "/agentic-tools"
+    },
+    {
+      "source": "/ask/overview",
+      "destination": "/overview"
+    },
+    {
+      "source": "/ask/quickstart",
+      "destination": "/overview"
+    },
+    {
+      "source": "/ask/dashboard",
+      "destination": "/overview"
     }
   ],
   "colors": {
@@ -47,13 +67,9 @@
                   "adding-libraries",
                   "library-updates",
                   "howto/claiming-libraries", "howto/verification", "howto/chat-widget",
-                  "howto/rules", "howto/private-sources", "howto/research-preview"
+                  "howto/rules", "howto/private-sources", "howto/automatic-refresh", "howto/gitops", "howto/experimental-tools",
+                  "howto/skills-over-mcp"
                 ]
-              },
-              {
-                "group": "Ask",
-                "expanded": false,
-                "pages": ["ask/overview", "ask/quickstart", "ask/dashboard"]
               },
               {
                 "group": "Account",
@@ -78,7 +94,20 @@
                   {
                     "group": "Auth",
                     "pages": [
-                      "enterprise/enterprise-managed-auth/entra",
+                      {
+                        "group": "Microsoft Entra ID",
+                        "pages": [
+                          "enterprise/enterprise-managed-auth/entra",
+                          "enterprise/enterprise-managed-auth/entra-scim",
+                          {
+                            "group": "MCP gateways (optional)",
+                            "pages": [
+                              "enterprise/enterprise-managed-auth/entra-apim",
+                              "enterprise/enterprise-managed-auth/mcp-gateway-entra"
+                            ]
+                          }
+                        ]
+                      },
                       "enterprise/enterprise-managed-auth/okta"
                     ]
                   },
@@ -95,16 +124,22 @@
                           "enterprise/integrations/gerrit",
                           "enterprise/integrations/confluence",
                           "enterprise/integrations/google-drive",
-                          "enterprise/integrations/aws-bedrock"
+                          "enterprise/integrations/notion",
+                          "enterprise/integrations/azure-devops",
+                          "enterprise/integrations/aws-bedrock",
+                          "enterprise/integrations/google-vertex-ai"
                         ]
                       },
                       {
                         "group": "Security",
                         "pages": [
                           "enterprise/security/entra-sso",
+                          "enterprise/security/adfs-sso",
                           "enterprise/security/oidc-sso",
                           "enterprise/security/saml-sso",
-                          "enterprise/security/library-access"
+                          "enterprise/security/library-access",
+                          "enterprise/security/mcp-oauth",
+                          "enterprise/security/outbound-connections"
                         ]
                       },
                       {
@@ -112,6 +147,7 @@
                         "pages": [
                           "enterprise/deployment/docker",
                           "enterprise/deployment/kubernetes",
+                          "enterprise/deployment/helm",
                           "enterprise/deployment/scaling",
                           "enterprise/deployment/vector-stores"
                         ]
@@ -122,7 +158,9 @@
                           "enterprise/library-import",
                           "enterprise/automatic-repository-updates",
                           "enterprise/gitops",
-                          "enterprise/backup-restore"
+                          "enterprise/authority-labels",
+                          "enterprise/backup-restore",
+                          "enterprise/decision-models"
                         ]
                       },
                       {

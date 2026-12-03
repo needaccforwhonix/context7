@@ -2,12 +2,21 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest"
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
+import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
+import { readFile } from "node:fs/promises";
 import { execSync } from "node:child_process";
 import { spawn, type ChildProcess } from "node:child_process";
-import { createDecipheriv } from "node:crypto";
+import { createDecipheriv, createHash, createHmac } from "node:crypto";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import {
+  createInstructionsExperiment,
+  LEGACY_SERVER_INSTRUCTIONS,
+} from "../src/lib/instructions-experiment.js";
+import type { InstructionsVariant } from "../src/lib/types.js";
+import { serverInstructions } from "../src/lib/server-instructions.js";
+import { QUERY_DOCS_TOOL, RESOLVE_LIBRARY_ID_TOOL } from "../src/lib/tool-names.js";
 
 // End-to-end tests: the real built binary (dist/index.js) is exercised over
 // both transports (spawned HTTP server, spawned stdio child) by both protocol
@@ -27,7 +36,34 @@ const FILTERED_NO_RESULTS_QUERY = "force-filtered-no-results";
 const UPSTREAM_ERROR_QUERY = "force-upstream-error";
 const SLOW_CONTEXT_QUERY = "force-slow-context";
 const INVALID_JSON_QUERY = "force-invalid-json";
+const STUB_CODE = "stub code text";
+const CODE_INDEXING_QUERY = "force-code-indexing";
+const CODE_NO_SOURCE_QUERY = "force-code-no-source";
+const CODE_GATEWAY_QUERY = "force-code-gateway";
+const CODE_BAD_TAG_QUERY = "force-code-bad-tag";
+const STUB_UPGRADE_GUIDE = "# Upgrading Next.js from 14 to 16";
+const PREPARING_FROM_VERSION = "13";
+const UNKNOWN_FROM_VERSION = "99";
+const UNAVAILABLE_FROM_VERSION = "12";
+/** A deployment without the endpoint answers a plain 404. */
+const MISSING_ENDPOINT_FROM_VERSION = "98";
 const CLIENT_IP_ASSERTION_KEY = "0123456789abcdef".repeat(4);
+/** team_a's skill in the stub's team skills snapshot; the ctx7sk-team-N keys are team_a's. */
+const TEAM_SKILL_MD =
+  "---\nname: team-guide\ndescription: How the team ships.\n---\n# Team guide\n";
+const TEAM_NOTES_MD = "# Release notes\n";
+const sha256Digest = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+const TEAM_FILES = new Map(
+  [TEAM_SKILL_MD, TEAM_NOTES_MD].map((text) => [sha256Digest(text), text] as const)
+);
+const TEAM_SKILL = {
+  uri: "skill://team-guide/SKILL.md",
+  frontmatter: { name: "team-guide", description: "How the team ships." },
+  resources: [
+    ["skill://team-guide/SKILL.md", TEAM_SKILL_MD],
+    ["skill://team-guide/references/notes.md", TEAM_NOTES_MD],
+  ].map(([uri, text]) => ({ uri, digest: sha256Digest(text), size: Buffer.byteLength(text) })),
+};
 const INVALID_OAUTH_TOKEN_BODY = {
   error: "invalid_oauth_token",
   message: "Invalid or expired OAuth token. Please re-authenticate to obtain a new token.",
@@ -62,6 +98,11 @@ interface RecordedRequest {
 
 const requests: RecordedRequest[] = [];
 const feedbackBodies: unknown[] = [];
+/** Bodies of the team skills usage reports the stub accepted. */
+const teamSkillsUsageReports: {
+  entries: { teamspace: string; skill?: string; kind: string; count: number; callers: string[] }[];
+  dropped: number;
+}[] = [];
 let stubServer: http.Server;
 let childEnv: Record<string, string>;
 let httpChild: ChildProcess;
@@ -90,12 +131,31 @@ function getFreePort(): Promise<number> {
   });
 }
 
+const definitionBodies: string[] = [];
+const stubExperimentConfig = { experimentId: "it-test", controlPercent: 50 };
+
 function startStubApi(): Promise<string> {
   stubServer = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://stub.local");
     const apiPath = url.pathname.replace(/^\/api/, "");
     requests.push({ path: apiPath, query: url.searchParams, headers: req.headers });
     const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
+    if (apiPath === "/v2/mcp/instructions-experiment" && req.method === "GET") {
+      // The A/B test's config, which the app keeps in Redis.
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(stubExperimentConfig));
+      return;
+    }
+    if (apiPath === "/v2/mcp/instructions-experiment") {
+      let body = "";
+      req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+      req.on("end", () => {
+        definitionBodies.push(body);
+        res.statusCode = 204;
+        res.end();
+      });
+      return;
+    }
     if (apiPath === "/v2/feedback") {
       let body = "";
       req.on("data", (chunk: Buffer) => (body += chunk.toString()));
@@ -105,6 +165,151 @@ function startStubApi(): Promise<string> {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ id: "stub-feedback" }));
       });
+      return;
+    }
+    if (apiPath === "/v2/version-upgrade-guide") {
+      const fromVersion = url.searchParams.get("fromVersion");
+      if (fromVersion === PREPARING_FROM_VERSION) {
+        res.statusCode = 202;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            status: "preparing",
+            retryAfter: 90,
+            message: "Indexing the source of next.js 13.0.0.",
+          })
+        );
+      } else if (fromVersion === UNAVAILABLE_FROM_VERSION) {
+        res.statusCode = 503;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: "guide_unavailable",
+            message: "The upgrade guide for Next.js 12.0.0 -> 16.0.0 could not be prepared.",
+          })
+        );
+      } else if (fromVersion === MISSING_ENDPOINT_FROM_VERSION) {
+        res.statusCode = 404;
+        res.setHeader("Content-Type", "text/html");
+        res.end("<html>Not Found</html>");
+      } else if (url.searchParams.get("page") === "9") {
+        res.statusCode = 400;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: "page_out_of_range",
+            message: "This guide has 3 pages; page 9 does not exist. Ask for a page from 1 to 3.",
+          })
+        );
+      } else if (fromVersion === UNKNOWN_FROM_VERSION) {
+        res.statusCode = 404;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({ error: "version_not_found", message: "No release 99 of next.js." })
+        );
+      } else {
+        res.setHeader("Content-Type", "text/plain");
+        res.end(STUB_UPGRADE_GUIDE);
+      }
+      return;
+    }
+    if (apiPath === "/internal/mcp/experimental-tools-snapshot") {
+      // Stands in for the app's snapshot (the hosted HTTP server holds the assertion key): the
+      // ctx7sk-exp-code-N keys' user turned on the code tools by their old name query-code (and an
+      // unknown tool), the ctx7sk-exp-all-N keys' user turned on all; ctx7sk-exp-fail-N and every
+      // other credential are not in it.
+      if (!req.headers["x-context7-mcp-assertion"]) {
+        res.statusCode = 401;
+        res.end();
+        return;
+      }
+      const sha = (key: string) => createHash("sha256").update(key).digest("hex");
+      const apiKeys: Record<string, string> = {};
+      for (let n = 1; n <= 9; n++) {
+        apiKeys[sha(`ctx7sk-exp-code-${n}`)] = "user_code";
+        apiKeys[sha(`ctx7sk-exp-all-${n}`)] = "user_all";
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("ETag", '"1"');
+      res.end(
+        JSON.stringify({
+          version: "1",
+          users: {
+            user_code: { all: false, tools: ["query-code", "not-a-tool"] },
+            user_all: { all: true, tools: [] },
+          },
+          apiKeys,
+        })
+      );
+      return;
+    }
+    if (
+      apiPath === "/internal/mcp/team-skills-snapshot" ||
+      apiPath === "/internal/mcp/team-skills-file" ||
+      apiPath === "/internal/mcp/team-skills-usage"
+    ) {
+      // Stands in for the app's team skills routes: teamspace team_a installed team-guide, and
+      // the ctx7sk-team-N keys are its members'. Each route takes only its own assertion.
+      const assertion = req.headers["x-context7-mcp-assertion"];
+      let subject: string | undefined;
+      try {
+        subject = typeof assertion === "string" ? decryptClientIpAssertion(assertion) : undefined;
+      } catch {
+        subject = undefined;
+      }
+      if (subject !== apiPath.slice("/internal/mcp/".length)) {
+        res.statusCode = 401;
+        res.end();
+        return;
+      }
+      if (apiPath === "/internal/mcp/team-skills-usage") {
+        let body = "";
+        req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+        req.on("end", () => {
+          teamSkillsUsageReports.push(JSON.parse(body));
+          res.statusCode = 204;
+          res.end();
+        });
+        return;
+      }
+      if (apiPath === "/internal/mcp/team-skills-file") {
+        const text =
+          url.searchParams.get("teamspace") === "team_a"
+            ? TEAM_FILES.get(url.searchParams.get("digest") ?? "")
+            : undefined;
+        res.statusCode = text === undefined ? 404 : 200;
+        res.end(text);
+        return;
+      }
+      const apiKeys: Record<string, string> = {};
+      for (let n = 1; n <= 9; n++) {
+        apiKeys[createHash("sha256").update(`ctx7sk-team-${n}`).digest("hex")] = "team_a";
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("ETag", '"1"');
+      res.end(
+        JSON.stringify({ version: "1", teams: { team_a: [TEAM_SKILL] }, apiKeys, users: {} })
+      );
+      return;
+    }
+    if (apiPath === "/v2/mcp/experimental-tools") {
+      // Stands in for the dashboard choice: ctx7sk-exp-code turned on the code tools by their old
+      // name query-code,
+      // ctx7sk-exp-all turned on all experimental tools (the app lists none of them here, as
+      // for a tool it does not know yet), ctx7sk-exp-fail cannot be read, every other
+      // credential turned on nothing.
+      if (bearer.startsWith("ctx7sk-exp-fail")) {
+        res.statusCode = 500;
+        res.end();
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          all: bearer.startsWith("ctx7sk-exp-all"),
+          tools: bearer.startsWith("ctx7sk-exp-code") ? ["query-code", "not-a-tool"] : [],
+        })
+      );
       return;
     }
     if (apiPath === "/v2/auth/check") {
@@ -178,6 +383,52 @@ function startStubApi(): Promise<string> {
         return;
       }
       res.end(url.searchParams.get("query") === EMPTY_CONTEXT_QUERY ? "" : STUB_DOCS);
+    } else if (apiPath === "/v2/code") {
+      const query = url.searchParams.get("pattern");
+      if (query === CODE_INDEXING_QUERY) {
+        res.statusCode = 202;
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("Retry-After", "30");
+        res.end(
+          JSON.stringify({
+            error: "indexing",
+            message: "The source of /vercel/next.js at v15.5.0 is being indexed.",
+            retryAfter: 30,
+          })
+        );
+        return;
+      }
+      if (query === CODE_NO_SOURCE_QUERY) {
+        res.statusCode = 422;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: "no_source",
+            message: "Source code search is not available for /websites/x.",
+          })
+        );
+        return;
+      }
+      if (query === CODE_GATEWAY_QUERY) {
+        res.statusCode = 502;
+        res.setHeader("Content-Type", "text/html");
+        res.end("<html>Bad Gateway</html>");
+        return;
+      }
+      if (query === CODE_BAD_TAG_QUERY) {
+        res.statusCode = 503;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: "index_failed",
+            message:
+              'Git tag "v0" of /vercel/next.js could not be indexed; the tag may not exist. Docs versions: v15.5.0.',
+          })
+        );
+        return;
+      }
+      res.setHeader("Content-Type", "text/plain");
+      res.end(STUB_CODE);
     } else {
       res.statusCode = 404;
       res.end();
@@ -573,13 +824,13 @@ describe("HTTP API key headers", () => {
   });
 });
 
-describe("research preview", () => {
-  // The preview tool list differs per caller, so a shared cache must not serve it to others.
+describe("experimental tools", () => {
+  // The experimental tool list differs per caller, so a shared cache must not serve it to others.
   async function toolsListCacheScope(
     transport: StreamableHTTPClientTransport | StdioClientTransport
   ) {
     const client = new Client(
-      { name: "research-preview-test", version: "1.0.0" },
+      { name: "experimental-test", version: "1.0.0" },
       { versionNegotiation: { mode: { pin: "2026-07-28" } } }
     );
     await client.connect(transport);
@@ -590,63 +841,756 @@ describe("research preview", () => {
     }
   }
 
-  const httpTransport = (url: string) =>
+  const httpTransport = (url: string, apiKey = "ctx7sk-local-test") =>
     new StreamableHTTPClientTransport(new URL(url), {
-      requestInit: { headers: { Authorization: "Bearer ctx7sk-local-test" } },
+      requestInit: { headers: { Authorization: `Bearer ${apiKey}` } },
     });
   const stdioTransport = (env: Record<string, string>) =>
     new StdioClientTransport({ command: process.execPath, args: [DIST], env });
 
-  test("marks tools/list private over HTTP only with ?research_preview=1", async () => {
-    expect(await toolsListCacheScope(httpTransport(httpUrl))).toBe("public");
-    expect(await toolsListCacheScope(httpTransport(`${httpUrl}?research_preview=1`))).toBe(
-      "private"
-    );
-  });
-
-  test("marks tools/list private over stdio only with CONTEXT7_RESEARCH_PREVIEW=1", async () => {
-    expect(await toolsListCacheScope(stdioTransport(childEnv))).toBe("public");
-    expect(
-      await toolsListCacheScope(stdioTransport({ ...childEnv, CONTEXT7_RESEARCH_PREVIEW: "1" }))
-    ).toBe("private");
-  });
-
-  test("lists submit-docs-feedback only with research preview and sends it to the API", async () => {
-    const toolNames = async (url: string) => {
-      const client = new Client({ name: "research-preview-test", version: "1.0.0" });
-      await client.connect(httpTransport(url));
-      try {
-        return (await client.listTools()).tools.map((tool) => tool.name);
-      } finally {
-        await client.close();
-      }
-    };
-    expect(await toolNames(httpUrl)).not.toContain("submit-docs-feedback");
-    expect(await toolNames(`${httpUrl}?research_preview=1`)).toContain("submit-docs-feedback");
-
-    const client = new Client({ name: "research-preview-test", version: "1.0.0" });
-    await client.connect(httpTransport(`${httpUrl}?research_preview=1`));
+  async function withTransport<T>(
+    transport: StreamableHTTPClientTransport | StdioClientTransport,
+    run: (client: Client) => Promise<T>
+  ): Promise<T> {
+    const client = new Client({ name: "experimental-test", version: "1.0.0" });
+    await client.connect(transport);
     try {
-      feedbackBodies.length = 0;
-      requests.length = 0;
-      const feedback = {
-        libraryId: "/vercel/next.js",
-        query: "app router caching",
-        score: 2,
-        issue: "outdated",
-        comment: "Shows the Next.js 14 cache defaults.",
-      };
-      const result = await client.callTool({ name: "submit-docs-feedback", arguments: feedback });
-
-      expect(result.isError).toBeFalsy();
-      expect(feedbackBodies).toEqual([feedback]);
-      const apiCall = requests.find((request) => request.path === "/v2/feedback");
-      expect(apiCall?.headers.authorization).toBe("Bearer ctx7sk-local-test");
-      expect(apiCall?.headers["x-context7-source"]).toBe("mcp-server");
-      expect(apiCall?.headers["x-context7-research-preview"]).toBe("1");
+      return await run(client);
     } finally {
       await client.close();
     }
+  }
+  const withClient = <T>(url: string, run: (client: Client) => Promise<T>, apiKey?: string) =>
+    withTransport(httpTransport(url, apiKey), run);
+  const toolNames = (url: string) =>
+    withClient(url, async (client) => (await client.listTools()).tools.map((tool) => tool.name));
+
+  test("marks tools/list private over HTTP for a signed-in caller", async () => {
+    // The test server requires a credential, so an anonymous HTTP list is covered over stdio.
+    expect(await toolsListCacheScope(httpTransport(httpUrl))).toBe("private");
+  });
+
+  test("marks tools/list private over stdio only with CONTEXT7_EXPERIMENTAL=1", async () => {
+    expect(await toolsListCacheScope(stdioTransport(childEnv))).toBe("public");
+    expect(
+      await toolsListCacheScope(stdioTransport({ ...childEnv, CONTEXT7_EXPERIMENTAL: "1" }))
+    ).toBe("private");
+  });
+
+  test("serves the control text over HTTP and stdio without a test, with the experimental sections only when those tools are on", async () => {
+    const instructions = (transport: StreamableHTTPClientTransport | StdioClientTransport) =>
+      withTransport(transport, async (client) => client.getInstructions() ?? "");
+    const httpText = await instructions(httpTransport(httpUrl));
+    expect(httpText).toBe(serverInstructions({ base: LEGACY_SERVER_INSTRUCTIONS }));
+    expect(await instructions(stdioTransport(childEnv))).toBe(httpText);
+
+    expect(await instructions(httpTransport(`${httpUrl}?experimental=1`))).toBe(
+      serverInstructions({
+        base: LEGACY_SERVER_INSTRUCTIONS,
+        codeTools: true,
+        feedbackRequest: true,
+      })
+    );
+  });
+
+  test("does not ask clients to load the docs tools up front without a test", async () => {
+    const tools = await withClient(httpUrl, async (client) => (await client.listTools()).tools);
+    for (const name of [RESOLVE_LIBRARY_ID_TOOL, QUERY_DOCS_TOOL]) {
+      expect(tools.find((t) => t.name === name)?._meta?.["anthropic/alwaysLoad"]).toBeUndefined();
+    }
+  });
+
+  describe("instructions A/B test", () => {
+    let abChild: ChildProcess;
+    let abUrl: string;
+    let abMetricsUrl: string;
+    // The server reads the config from the stub API at startup.
+    const experimentEnv = { CONTEXT7_INSTRUCTIONS_EXPERIMENT: "remote" };
+    // The same experiment and key as the server, so the test knows each key's arm.
+    const experiment = createInstructionsExperiment(stubExperimentConfig, {
+      report: () => {},
+      hmac: (message) =>
+        createHmac("sha256", Buffer.from(CLIENT_IP_ASSERTION_KEY, "hex")).update(message).digest(),
+    });
+    const keyFor = (arm: InstructionsVariant) => {
+      for (let i = 0; ; i++) {
+        const apiKey = `ctx7sk-ab-${i}`;
+        if (experiment.assign({ apiKey })?.variant === arm) return apiKey;
+      }
+    };
+    const instructionsFor = (arm: InstructionsVariant) =>
+      experiment.sessionConfig(experiment.assign({ apiKey: keyFor(arm) })).instructions;
+    const keyTransport = (apiKey: string) =>
+      new StreamableHTTPClientTransport(new URL(abUrl), {
+        requestInit: { headers: { Authorization: `Bearer ${apiKey}` } },
+      });
+
+    beforeAll(async () => {
+      const metricsPort = await getFreePort();
+      abMetricsUrl = `http://127.0.0.1:${metricsPort}/metrics`;
+      ({ child: abChild, url: abUrl } = await startHttpChild({
+        port: 0,
+        environment: {
+          ...childEnv,
+          OTEL_EXPORTER_PROMETHEUS_PORT: String(metricsPort),
+          ...experimentEnv,
+        },
+      }));
+    }, 60_000);
+
+    afterAll(() => {
+      abChild?.kill();
+    });
+
+    test.each(["control", "treatment"] as const)(
+      "gives the %s arm its text, tool meta, and API header",
+      async (arm) => {
+        const apiKey = keyFor(arm);
+        const client = new Client({ name: "ab-test-client", version: "1.0.0" });
+        await client.connect(keyTransport(apiKey));
+        try {
+          expect(client.getInstructions()).toBe(instructionsFor(arm));
+          const { tools } = await client.listTools();
+          for (const name of ["resolve-library-id", "query-docs"]) {
+            const tool = tools.find((t) => t.name === name);
+            expect(tool?._meta?.["anthropic/alwaysLoad"]).toBe(
+              arm === "treatment" ? true : undefined
+            );
+          }
+          requests.length = 0;
+          await client.callTool({
+            name: "resolve-library-id",
+            arguments: { query: "app router", libraryName: "Next.js" },
+          });
+          const apiCall = requests.find((request) => request.path === "/v2/libs/search");
+          expect(apiCall?.headers.authorization).toBe(`Bearer ${apiKey}`);
+          // The arm reaches the app sealed, so a caller cannot set it.
+          const sealed = apiCall?.headers["x-context7-instructions-assertion"] as string;
+          expect(sealed).toMatch(/^a1:/);
+          expect(JSON.parse(decryptClientIpAssertion(sealed))).toEqual(
+            experiment.assign({ apiKey })
+          );
+        } finally {
+          await client.close();
+        }
+      }
+    );
+
+    test.each(["control", "treatment"] as const)(
+      "gives submit-docs-feedback the %s arm's up-front loading hint",
+      async (arm) => {
+        // Behind tool search, agents often skip loading the feedback tool after query-docs, so
+        // treatment loads it up front; control keeps every tool deferred.
+        const transport = new StreamableHTTPClientTransport(new URL(`${abUrl}?experimental=1`), {
+          requestInit: { headers: { Authorization: `Bearer ${keyFor(arm)}` } },
+        });
+        const tools = await withTransport(
+          transport,
+          async (client) => (await client.listTools()).tools
+        );
+        const alwaysLoad = (name: string) =>
+          tools.find((t) => t.name === name)?._meta?.["anthropic/alwaysLoad"];
+        expect(alwaysLoad("submit-docs-feedback")).toBe(arm === "treatment" ? true : undefined);
+        expect(alwaysLoad("grep-code")).toBeUndefined();
+      }
+    );
+
+    test("reports each exposure to the app without the caller's credentials", async () => {
+      requests.length = 0;
+      for (const arm of ["control", "treatment"] as const) {
+        const client = new Client({ name: "ab-test-client", version: "1.0.0" });
+        await client.connect(keyTransport(keyFor(arm)));
+        await client.close();
+      }
+      // The report is fire-and-forget, so give it a moment.
+      const deadline = Date.now() + 5_000;
+      const exposures = () => requests.filter((r) => r.path === "/v2/mcp/instructions-exposure");
+      while (exposures().length < 2 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const reported = exposures().map((r) => {
+        expect(r.headers.authorization).toBeUndefined();
+        expect(r.headers["x-context7-client-ide"]).toBe("ab-test-client");
+        return JSON.parse(
+          decryptClientIpAssertion(r.headers["x-context7-instructions-assertion"] as string)
+        ).variant;
+      });
+      expect(reported.sort()).toEqual(["control", "treatment"]);
+
+      // The first exposure also sends what each arm gets, once per process.
+      expect(definitionBodies).toHaveLength(1);
+      const definition = JSON.parse(decryptClientIpAssertion(definitionBodies[0]!));
+      expect(definitionBodies[0]!.startsWith("p1:")).toBe(true);
+      expect(definition.arms.control).toEqual({
+        instructions: LEGACY_SERVER_INSTRUCTIONS,
+        alwaysLoad: false,
+      });
+      expect(definition.arms.treatment.alwaysLoad).toBe(true);
+    });
+
+    test("does not report an exposure for a request the SDK refused", async () => {
+      requests.length = 0;
+      const response = await fetch(abUrl, {
+        method: "POST",
+        // The SDK answers 406 without text/event-stream in Accept.
+        headers: {
+          "content-type": "application/json",
+          accept: "text/plain",
+          authorization: `Bearer ${keyFor("treatment")}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "ab-test-client", version: "1.0.0" },
+          },
+        }),
+      });
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(requests.filter((r) => r.path === "/v2/mcp/instructions-exposure")).toHaveLength(0);
+    });
+
+    test("marks tools/list private while the test runs", async () => {
+      expect(await toolsListCacheScope(keyTransport(keyFor("treatment")))).toBe("private");
+      expect(await toolsListCacheScope(keyTransport(keyFor("control")))).toBe("private");
+    });
+
+    // server/discover carries the instructions, so a shared cache must not reuse it either.
+    async function discoverCacheScope(url: string, apiKey: string) {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          authorization: `Bearer ${apiKey}`,
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "server/discover",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "server/discover",
+          params: {
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {},
+              "io.modelcontextprotocol/clientInfo": { name: "ab-test-client", version: "1.0.0" },
+            },
+          },
+        }),
+      });
+      const text = await response.text();
+      const json = text.trimStart().startsWith("{")
+        ? text
+        : text
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5))
+            .join("");
+      const result = (
+        JSON.parse(json) as { result?: { cacheScope?: string; instructions?: string } }
+      ).result;
+      return { scope: result?.cacheScope, instructions: result?.instructions };
+    }
+
+    test("marks server/discover private while the test runs", async () => {
+      for (const arm of ["control", "treatment"] as const) {
+        const discovered = await discoverCacheScope(abUrl, keyFor(arm));
+        expect(discovered.scope).toBe("private");
+        expect(discovered.instructions).toBe(instructionsFor(arm));
+      }
+    });
+
+    test("counts instruction requests per arm and client, and tool calls per arm", async () => {
+      const lines = (await (await fetch(abMetricsUrl)).text()).split("\n");
+      const count = (metric: string, labels: string[]) =>
+        lines
+          .filter((line) => line.startsWith(`${metric}{`) && labels.every((l) => line.includes(l)))
+          .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
+      for (const arm of ["control", "treatment"]) {
+        const variant = `context7_mcp_instructions_variant="${arm}"`;
+        expect(
+          count("context7_mcp_instructions_experiment_instruction_requests_total", [
+            variant,
+            'context7_mcp_client_name="ab-test-client"',
+          ])
+        ).toBeGreaterThanOrEqual(1);
+        expect(
+          count("mcp_server_operation_duration_count", [
+            variant,
+            'gen_ai_tool_name="resolve-library-id"',
+          ])
+        ).toBeGreaterThanOrEqual(1);
+      }
+      // Modern clients send their name in the _meta envelope, not in clientInfo.
+      expect(
+        count("context7_mcp_instructions_experiment_instruction_requests_total", [
+          'context7_mcp_client_name="unknown"',
+        ])
+      ).toBe(0);
+    });
+
+    test("leaves the default server out of the test", async () => {
+      requests.length = 0;
+      await withClient(httpUrl, (client) =>
+        client.callTool({
+          name: "resolve-library-id",
+          arguments: { query: "app router", libraryName: "Next.js" },
+        })
+      );
+      const apiCall = requests.find((request) => request.path === "/v2/libs/search");
+      expect(apiCall).toBeDefined();
+      expect(apiCall?.headers["x-context7-instructions-assertion"]).toBeUndefined();
+    });
+  });
+
+  test("lists every experimental tool with ?experimental=1 or its old name", async () => {
+    for (const url of [`${httpUrl}?experimental=1`, `${httpUrl}?research_preview=1`]) {
+      expect(await toolNames(url)).toEqual(
+        expect.arrayContaining([
+          "grep-code",
+          "glob-code",
+          "read-code",
+          "find-symbol",
+          "get-upgrade-guide",
+          "submit-docs-feedback",
+        ])
+      );
+    }
+  });
+
+  test("lists the experimental tools the signed-in user turned on", async () => {
+    requests.length = 0;
+    const names = await withClient(
+      httpUrl,
+      async (client) => (await client.listTools()).tools.map((tool) => tool.name),
+      "ctx7sk-exp-code-1"
+    );
+    expect(names).toEqual(
+      expect.arrayContaining(["grep-code", "glob-code", "read-code", "find-symbol"])
+    );
+    expect(names).not.toContain("query-code");
+    expect(names).not.toContain("get-upgrade-guide");
+    expect(names).not.toContain("submit-docs-feedback");
+
+    // Answered from the in-memory snapshot: no lookup per credential.
+    expect(requests.some((request) => request.path === "/v2/mcp/experimental-tools")).toBe(false);
+  });
+
+  test("lists every experimental tool it has when the user turned on all of them", async () => {
+    const names = await withClient(
+      httpUrl,
+      async (client) => (await client.listTools()).tools.map((tool) => tool.name),
+      "ctx7sk-exp-all-1"
+    );
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "grep-code",
+        "glob-code",
+        "read-code",
+        "find-symbol",
+        "get-upgrade-guide",
+        "submit-docs-feedback",
+      ])
+    );
+  });
+
+  test("never asks the app for a credential's choice per request", async () => {
+    requests.length = 0;
+    for (let i = 0; i < 2; i++) {
+      await withClient(httpUrl, (client) => client.listTools(), "ctx7sk-exp-code-2");
+    }
+    expect(requests.some((request) => request.path === "/v2/mcp/experimental-tools")).toBe(false);
+  });
+
+  test("lists no experimental tool for a credential the snapshot does not hold", async () => {
+    requests.length = 0;
+    const names = await withClient(
+      httpUrl,
+      async (client) => (await client.listTools()).tools.map((tool) => tool.name),
+      "ctx7sk-exp-fail-1"
+    );
+    expect(names).toEqual(expect.arrayContaining(["resolve-library-id", "query-docs"]));
+    expect(names.some((name) => ["grep-code", "get-upgrade-guide"].includes(name))).toBe(false);
+  });
+
+  test("calls grep-code over HTTP when the signed-in user turned the code tools on", async () => {
+    requests.length = 0;
+    const result = await withClient(
+      httpUrl,
+      (client) =>
+        client.callTool({
+          name: "grep-code",
+          arguments: { libraryId: "/vercel/next.js", pattern: "useRouter" },
+        }),
+      "ctx7sk-exp-code-4"
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toMatchObject([{ type: "text", text: STUB_CODE }]);
+    const codeCall = requests.find((request) => request.path === "/v2/code");
+    expect(codeCall?.headers.authorization).toBe("Bearer ctx7sk-exp-code-4");
+  });
+
+  test("marks server/discover private for a signed-in caller", async () => {
+    const client = new Client(
+      { name: "experimental-test", version: "1.0.0" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } }
+    );
+    await client.connect(httpTransport(httpUrl, "ctx7sk-exp-all-2"));
+    try {
+      const discover = client.getDiscoverResult() as { cacheScope?: string; instructions?: string };
+      expect(discover.cacheScope).toBe("private");
+      expect(discover.instructions).toContain("submit-docs-feedback");
+      expect(discover.instructions).toContain("read the library's source with 'grep-code'");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("leaves the code tools out of the instructions when they are off", async () => {
+    const client = new Client(
+      { name: "experimental-test", version: "1.0.0" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } }
+    );
+    await client.connect(httpTransport(httpUrl, "ctx7sk-no-tools-1"));
+    try {
+      const discover = client.getDiscoverResult() as { instructions?: string };
+      expect(discover.instructions).toBe(serverInstructions({ base: LEGACY_SERVER_INSTRUCTIONS }));
+      expect(discover.instructions).not.toContain("grep-code");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("lists the dashboard choice over stdio with an API key", async () => {
+    const client = new Client({ name: "experimental-test", version: "1.0.0" });
+    await client.connect(
+      stdioTransport({ ...childEnv, CONTEXT7_API_KEY: "ctx7sk-exp-code-stdio" })
+    );
+    try {
+      const names = (await client.listTools()).tools.map((tool) => tool.name);
+      expect(names).toContain("grep-code");
+      expect(names).not.toContain("get-upgrade-guide");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("lists every experimental tool over stdio with the old CONTEXT7_RESEARCH_PREVIEW=1", async () => {
+    const client = new Client({ name: "experimental-test", version: "1.0.0" });
+    await client.connect(stdioTransport({ ...childEnv, CONTEXT7_RESEARCH_PREVIEW: "1" }));
+    try {
+      const names = (await client.listTools()).tools.map((tool) => tool.name);
+      expect(names).toEqual(
+        expect.arrayContaining([
+          "grep-code",
+          "glob-code",
+          "read-code",
+          "find-symbol",
+          "get-upgrade-guide",
+          "submit-docs-feedback",
+        ])
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("marks API calls of a signed-in user with experimental tools on", async () => {
+    requests.length = 0;
+    await withClient(
+      httpUrl,
+      (client) =>
+        client.callTool({
+          name: "query-docs",
+          arguments: { libraryId: "/vercel/next.js", query: "routing" },
+        }),
+      "ctx7sk-exp-code-3"
+    );
+    const apiCall = requests.find((request) => request.path === "/v2/context");
+    expect(apiCall?.headers["x-context7-experimental"]).toBe("1");
+  });
+
+  test("lists submit-docs-feedback only when on and sends it to the API", async () => {
+    expect(await toolNames(httpUrl)).not.toContain("submit-docs-feedback");
+    expect(await toolNames(`${httpUrl}?experimental=1`)).toContain("submit-docs-feedback");
+
+    feedbackBodies.length = 0;
+    requests.length = 0;
+    const feedback = {
+      libraryId: "/vercel/next.js",
+      query: "app router caching",
+      score: 2,
+      issue: "outdated",
+      comment: "Shows the Next.js 14 cache defaults.",
+    };
+    const result = await withClient(`${httpUrl}?experimental=1`, (client) =>
+      client.callTool({ name: "submit-docs-feedback", arguments: feedback })
+    );
+
+    expect(result.isError).toBeFalsy();
+    expect(feedbackBodies).toEqual([feedback]);
+    const apiCall = requests.find((request) => request.path === "/v2/feedback");
+    expect(apiCall?.headers.authorization).toBe("Bearer ctx7sk-local-test");
+    expect(apiCall?.headers["x-context7-source"]).toBe("mcp-server");
+    expect(apiCall?.headers["x-context7-experimental"]).toBe("1");
+  });
+
+  describe("get-upgrade-guide", () => {
+    const callGuide = (args: Record<string, string | number>) =>
+      withClient(`${httpUrl}?experimental=1`, (client) =>
+        client.callTool({
+          name: "get-upgrade-guide",
+          arguments: { libraryId: "/vercel/next.js", ...args },
+        })
+      );
+    const resultText = (result: Awaited<ReturnType<typeof callGuide>>) =>
+      (result.content as { type: string; text: string }[])[0].text;
+
+    beforeEach(() => {
+      requests.length = 0;
+    });
+
+    test("is listed only when on", async () => {
+      expect(await toolNames(httpUrl)).not.toContain("get-upgrade-guide");
+      expect(await toolNames(`${httpUrl}?experimental=1`)).toContain("get-upgrade-guide");
+    });
+
+    test("sends the versions to the API and returns the guide text", async () => {
+      const result = await callGuide({ fromVersion: "14.2.35", toVersion: "16" });
+
+      expect(result.isError).toBeFalsy();
+      expect(resultText(result)).toBe(STUB_UPGRADE_GUIDE);
+      const apiCall = requests.find((request) => request.path === "/v2/version-upgrade-guide");
+      expect(Object.fromEntries(apiCall!.query)).toEqual({
+        libraryId: "/vercel/next.js",
+        fromVersion: "14.2.35",
+        toVersion: "16",
+        page: "1",
+      });
+      expect(apiCall?.headers.authorization).toBe("Bearer ctx7sk-local-test");
+      expect(apiCall?.headers["x-context7-source"]).toBe("mcp-server");
+      expect(apiCall?.headers["x-context7-experimental"]).toBe("1");
+    });
+
+    test("omits toVersion when not given", async () => {
+      await callGuide({ fromVersion: "14" });
+
+      const apiCall = requests.find((request) => request.path === "/v2/version-upgrade-guide");
+      expect(apiCall?.query.has("toVersion")).toBe(false);
+    });
+
+    test("sends the page when given", async () => {
+      const result = await callGuide({ fromVersion: "14", page: 2 });
+
+      expect(result.isError).toBeFalsy();
+      const apiCall = requests.find((request) => request.path === "/v2/version-upgrade-guide");
+      expect(apiCall?.query.get("page")).toBe("2");
+    });
+
+    test("sends page 1 when no page is given", async () => {
+      await callGuide({ fromVersion: "14" });
+
+      const apiCall = requests.find((request) => request.path === "/v2/version-upgrade-guide");
+      expect(apiCall?.query.get("page")).toBe("1");
+    });
+
+    test("accepts a page sent as a numeric string", async () => {
+      const result = await callGuide({ fromVersion: "14", page: "2" });
+
+      expect(result.isError).toBeFalsy();
+      const apiCall = requests.find((request) => request.path === "/v2/version-upgrade-guide");
+      expect(apiCall?.query.get("page")).toBe("2");
+    });
+
+    test("rejects a page that is not a whole number without calling the API", async () => {
+      const result = await callGuide({ fromVersion: "14", page: "two" });
+
+      expect(result.isError).toBe(true);
+      expect(requests.some((request) => request.path === "/v2/version-upgrade-guide")).toBe(false);
+    });
+
+    test("returns the API's message for a page past the last as an answer, not an error", async () => {
+      const result = await callGuide({ fromVersion: "14", page: 9 });
+
+      expect(result.isError).toBeFalsy();
+      expect(resultText(result)).toBe(
+        "This guide has 3 pages; page 9 does not exist. Ask for a page from 1 to 3."
+      );
+    });
+
+    test("rejects a page below 1 without calling the API", async () => {
+      const result = await callGuide({ fromVersion: "14", page: 0 });
+
+      expect(result.isError).toBe(true);
+      expect(requests.some((request) => request.path === "/v2/version-upgrade-guide")).toBe(false);
+    });
+
+    test("tells the agent to call again while the guide is prepared", async () => {
+      const result = await callGuide({ fromVersion: PREPARING_FROM_VERSION });
+
+      expect(result.isError).toBeFalsy();
+      expect(resultText(result)).toContain("being prepared");
+      expect(resultText(result)).toContain("after 90 seconds");
+      expect(resultText(result)).toContain("Indexing the source of next.js 13.0.0.");
+    });
+
+    test("returns the API's 503 guide_unavailable message as an answer, not an error", async () => {
+      const result = await callGuide({ fromVersion: UNAVAILABLE_FROM_VERSION });
+
+      expect(result.isError).toBeFalsy();
+      expect(resultText(result)).toBe(
+        "The upgrade guide for Next.js 12.0.0 -> 16.0.0 could not be prepared."
+      );
+    });
+
+    test("returns the API's 404 message as an answer, not an error", async () => {
+      const result = await callGuide({ fromVersion: UNKNOWN_FROM_VERSION });
+
+      expect(result.isError).toBeFalsy();
+      expect(resultText(result)).toBe("No release 99 of next.js.");
+    });
+
+    test("reports a 404 that is not the endpoint's answer as an upstream error", async () => {
+      const result = await callGuide({ fromVersion: MISSING_ENDPOINT_FROM_VERSION });
+
+      expect(resultText(result)).toContain("not available");
+      expect(resultText(result)).not.toContain("library");
+    });
+  });
+});
+
+describe("team skills", () => {
+  const CONTEXT7_MCP_URI = "skill://context7-mcp/SKILL.md";
+
+  async function withSkills<T>(
+    transport: StreamableHTTPClientTransport | StdioClientTransport,
+    run: (skills: SkillsClient, client: Client) => Promise<T>
+  ): Promise<T> {
+    const client = new Client(
+      { name: "team-skills-test", version: "1.0.0" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } }
+    );
+    await client.connect(transport);
+    try {
+      return await run(new SkillsClient(client), client);
+    } finally {
+      await client.close();
+    }
+  }
+  const httpTransport = (url: string, apiKey?: string) =>
+    new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} },
+    });
+  const fileReads = () =>
+    requests.filter((request) => request.path === "/internal/mcp/team-skills-file");
+
+  test("lists and reads the skills of the caller's teamspace, verified by digest", async () => {
+    requests.length = 0;
+    await withSkills(httpTransport(httpUrl, "ctx7sk-team-1"), async (skills, client) => {
+      const listing = await skills.list();
+      expect(listing.invalid).toEqual([]);
+      expect(listing.skills.map((skill) => skill.uri)).toEqual([CONTEXT7_MCP_URI, TEAM_SKILL.uri]);
+      expect(listing.cacheScope).toBe("private");
+
+      const guide = listing.skills[1];
+      expect(guide).toEqual(TEAM_SKILL);
+      expect(await skills.read(guide)).toMatchObject({ verified: true, text: TEAM_SKILL_MD });
+      expect(await skills.read(guide, "references/notes.md")).toMatchObject({
+        verified: true,
+        text: TEAM_NOTES_MD,
+      });
+
+      // resources/list is cached publicly, so it names only the skill everyone gets.
+      const { resources } = await client.listResources();
+      expect(resources.map((resource) => resource.uri)).toEqual([CONTEXT7_MCP_URI]);
+    });
+    expect(fileReads().map((request) => request.query.get("digest"))).toEqual(
+      TEAM_SKILL.resources.map((file) => file.digest)
+    );
+    expect(fileReads().every((request) => request.query.get("teamspace") === "team_a")).toBe(true);
+
+    // The process keeps verified files by digest: another member's read does not fetch again.
+    requests.length = 0;
+    await withSkills(httpTransport(httpUrl, "ctx7sk-team-2"), async (skills) => {
+      const { skills: entries } = await skills.list();
+      expect(await skills.read(entries[1], "references/notes.md")).toMatchObject({
+        verified: true,
+      });
+    });
+    expect(fileReads()).toHaveLength(0);
+  });
+
+  test("reports members' team skill calls to the app when it shuts down", async () => {
+    const { child, url } = await startHttpChild({ port: 0 });
+    const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+    teamSkillsUsageReports.length = 0;
+    try {
+      for (const apiKey of ["ctx7sk-team-4", "ctx7sk-team-5"]) {
+        await withSkills(httpTransport(url, apiKey), async (skills) => {
+          const { skills: entries } = await skills.list();
+          await skills.read(entries[1], "references/notes.md");
+        });
+      }
+      // Outside the teamspace: not counted.
+      await withSkills(httpTransport(url, "ctx7sk-local-test"), (skills) => skills.list());
+      child.kill("SIGTERM");
+      expect(await exited).toBe(0);
+    } finally {
+      child.kill();
+    }
+    const calls = teamSkillsUsageReports
+      .flatMap((report) => report.entries)
+      .map(({ teamspace, skill, kind, count, callers }) => ({
+        teamspace,
+        skill,
+        kind,
+        count,
+        callers: callers.length,
+      }));
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        { teamspace: "team_a", skill: undefined, kind: "list", count: 2, callers: 2 },
+        { teamspace: "team_a", skill: "team-guide", kind: "read", count: 2, callers: 2 },
+      ])
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  test("serves only context7-mcp outside a teamspace, publicly cached only for anonymous callers", async () => {
+    const observeServer = await startHttpChild({
+      environment: { ...childEnv, MCP_AUTH_ENFORCEMENT: "observe" },
+      port: 0,
+    });
+    try {
+      for (const apiKey of [undefined, "ctx7sk-local-test"]) {
+        await withSkills(httpTransport(observeServer.url, apiKey), async (skills) => {
+          const listing = await skills.list();
+          expect(listing.skills.map((skill) => skill.uri)).toEqual([CONTEXT7_MCP_URI]);
+          // A key outside any teamspace can gain skills at the next poll (a first install), so
+          // its listing is private and short-lived; an anonymous one never changes.
+          expect(listing.cacheScope).toBe(apiKey ? "private" : "public");
+          await expect(skills.get(TEAM_SKILL.uri)).rejects.toThrow();
+        });
+      }
+    } finally {
+      observeServer.child.kill();
+    }
+  });
+
+  test("serves only context7-mcp over stdio, even with a member's API key", async () => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [DIST],
+      env: { ...childEnv, CONTEXT7_API_KEY: "ctx7sk-team-3" },
+    });
+    await withSkills(transport, async (skills) => {
+      expect((await skills.list()).skills.map((skill) => skill.uri)).toEqual([CONTEXT7_MCP_URI]);
+    });
   });
 });
 
@@ -858,16 +1802,27 @@ describe.each([
       "language",
       "libraryId",
       "query",
+      "version",
     ]);
   });
 
-  // The declared `capabilities: { prompts: {}, resources: {} }` replaced three
-  // hand-written empty-list handlers; clients that call these unconditionally
-  // must still get an empty collection rather than "method not found".
-  test("answers prompts/resources list requests with empty collections", async () => {
+  // The declared `capabilities: { prompts: {} }` replaced a hand-written
+  // empty-list handler; clients that call it unconditionally must still get an
+  // empty collection rather than "method not found".
+  test("answers prompts/list with an empty collection", async () => {
     expect((await client.listPrompts()).prompts).toEqual([]);
-    expect((await client.listResources()).resources).toEqual([]);
-    expect((await client.listResourceTemplates()).resourceTemplates).toEqual([]);
+  });
+
+  test("serves the context7-mcp skill as the repo's SKILL.md", async () => {
+    const skills = new SkillsClient(client);
+    expect(skills.supported).toBe(true);
+    const listing = await skills.list();
+    expect(listing.invalid).toEqual([]);
+    expect(listing.skills.map((s) => s.uri)).toEqual(["skill://context7-mcp/SKILL.md"]);
+    const file = await skills.read(listing.skills[0]);
+    expect(file.text).toBe(
+      await readFile(path.join(PKG_ROOT, "../../skills/context7-mcp/SKILL.md"), "utf8")
+    );
   });
 
   test("calls query-docs end to end", async () => {
@@ -883,7 +1838,7 @@ describe.each([
     expect(apiCalls[0].query.get("libraryId")).toBe("/vercel/next.js");
     expect(apiCalls[0].query.get("query")).toBe("app router");
     expect(apiCalls[0].headers["x-context7-transport"]).toBe(transportKind);
-    expect(apiCalls[0].headers["x-context7-research-preview"]).toBeUndefined();
+    expect(apiCalls[0].headers["x-context7-experimental"]).toBeUndefined();
     if (transportKind === "http") {
       expect(apiCalls[0].headers["mcp-client-ip-assertion"]).toMatch(/^v1:/);
       expect(
@@ -953,6 +1908,14 @@ describe.each([
       arguments: { libraryId: "/websites/twilio", query: "send an SMS", language: "Python" },
     });
     expect(requests.find((r) => r.path === "/v2/context")!.query.get("language")).toBe("Python");
+  });
+
+  test("forwards the version to the context endpoint", async () => {
+    await client.callTool({
+      name: "query-docs",
+      arguments: { libraryId: "/vercel/next.js", query: "caching", version: "^15.4.3" },
+    });
+    expect(requests.find((r) => r.path === "/v2/context")!.query.get("version")).toBe("^15.4.3");
   });
 
   test("accepts a long language hint instead of rejecting the call", async () => {
@@ -1604,5 +2567,286 @@ describe("expired OAuth access tokens", () => {
     expect(exported).toMatch(
       /context7_mcp_upstream_requests_total\{[^}]*context7_upstream_operation="auth_check"[^}]*\} [1-9]/
     );
+  });
+});
+
+describe("code tools", () => {
+  async function stdioClient(environment: Record<string, string>) {
+    const client = new Client({ name: "code-tools-test", version: "1.0.0" });
+    await client.connect(
+      new StdioClientTransport({ command: process.execPath, args: [DIST], env: environment })
+    );
+    return client;
+  }
+
+  const CODE_TOOLS = ["find-symbol", "glob-code", "grep-code", "read-code"];
+
+  /** Calls a tool and returns the /v2/code request it sent, if any. */
+  async function sent(client: Client, name: string, args: Record<string, unknown>) {
+    const before = requests.length;
+    const result = await client.callTool({ name, arguments: args });
+    const request = requests.slice(before).find((candidate) => candidate.path === "/v2/code");
+    return { result, query: request?.query };
+  }
+
+  test("are not listed without the flag", async () => {
+    const client = await stdioClient(childEnv);
+    try {
+      const names = (await client.listTools()).tools.map((tool) => tool.name);
+      for (const name of [...CODE_TOOLS, "query-code"]) expect(names).not.toContain(name);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("are listed with the flag, with the parameters of Grep, Glob and Read", async () => {
+    const client = await stdioClient({ ...childEnv, CONTEXT7_EXPERIMENTAL: "1" });
+    try {
+      const { tools } = await client.listTools();
+      const names = tools.map((tool) => tool.name);
+      expect(names).toEqual(expect.arrayContaining(CODE_TOOLS));
+      expect(names).not.toContain("query-code");
+      const fields = (name: string) =>
+        Object.keys(tools.find((tool) => tool.name === name)?.inputSchema.properties ?? {}).sort();
+      expect(fields("grep-code")).toEqual([
+        "-A",
+        "-B",
+        "-C",
+        "-F",
+        "-i",
+        "-n",
+        "-w",
+        "glob",
+        "head_limit",
+        "libraryId",
+        "multiline",
+        "offset",
+        "output_mode",
+        "path",
+        "pattern",
+        "type",
+        "version",
+      ]);
+      expect(fields("glob-code")).toEqual([
+        "head_limit",
+        "libraryId",
+        "offset",
+        "path",
+        "pattern",
+        "version",
+      ]);
+      expect(fields("read-code")).toEqual(["file_path", "libraryId", "limit", "offset", "version"]);
+      expect(fields("find-symbol")).toEqual([
+        "head_limit",
+        "libraryId",
+        "offset",
+        "operation",
+        "path",
+        "symbol",
+        "version",
+      ]);
+      for (const name of CODE_TOOLS) {
+        expect(tools.find((tool) => tool.name === name)?.annotations?.readOnlyHint).toBe(true);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("send their arguments to /v2/code", async () => {
+    const client = await stdioClient({ ...childEnv, CONTEXT7_EXPERIMENTAL: "1" });
+    try {
+      const grep = await sent(client, "grep-code", {
+        libraryId: "/vercel/next.js",
+        pattern: "use(Router|Params)",
+        path: "packages/next",
+        glob: "!**/test/**",
+        type: "typescript",
+        output_mode: "count",
+        "-i": true,
+        "-B": 1,
+        "-A": 2,
+        "-w": true,
+        multiline: true,
+      });
+      expect(grep.result.isError).toBeFalsy();
+      expect(grep.result.content).toMatchObject([{ type: "text", text: STUB_CODE }]);
+      expect(grep.query?.get("operation")).toBe("grep");
+      // The API answers "being indexed" after a short wait, so the agent is not held.
+      expect(grep.query?.get("wait")).toBe("5");
+      expect(grep.query?.get("pattern")).toBe("use(Router|Params)");
+      expect(grep.query?.get("path")).toBe("packages/next");
+      expect(grep.query?.getAll("glob")).toEqual([
+        "!**/test/**",
+        "*.ts",
+        "*.tsx",
+        "*.mts",
+        "*.cts",
+      ]);
+      expect(grep.query?.get("output_mode")).toBe("count");
+      expect(grep.query?.get("ignore_case")).toBe("true");
+      expect(grep.query?.get("before_context")).toBe("1");
+      expect(grep.query?.get("after_context")).toBe("2");
+      expect(grep.query?.get("word_regexp")).toBe("true");
+      expect(grep.query?.get("multiline")).toBe("true");
+      expect(grep.query?.get("multiline_dotall")).toBe("true");
+
+      const glob = await sent(client, "glob-code", {
+        libraryId: "/vercel/next.js",
+        pattern: "**/*router*.ts",
+        path: "packages",
+      });
+      expect(glob.query?.get("operation")).toBe("list");
+      expect(glob.query?.getAll("glob")).toEqual(["**/*router*.ts"]);
+      expect(glob.query?.get("path")).toBe("packages");
+      expect(glob.query?.get("pattern")).toBeNull();
+
+      const read = await sent(client, "read-code", {
+        libraryId: "/vercel/next.js",
+        file_path: "packages/next/src/client/router.ts",
+        offset: 40,
+        limit: 500,
+      });
+      expect(read.query?.get("operation")).toBe("read");
+      expect(read.query?.get("path")).toBe("packages/next/src/client/router.ts#L40-L239");
+
+      const symbol = await sent(client, "find-symbol", {
+        libraryId: "/vercel/next.js",
+        operation: "definition",
+        symbol: "useRouter",
+        path: "packages/next",
+      });
+      expect(symbol.query?.get("operation")).toBe("definition");
+      expect(symbol.query?.get("pattern")).toBe("useRouter");
+      expect(symbol.query?.get("path")).toBe("packages/next");
+
+      const outline = await sent(client, "find-symbol", {
+        libraryId: "/vercel/next.js",
+        operation: "outline",
+        path: "packages/next/src/client/router.ts",
+      });
+      expect(outline.query?.get("operation")).toBe("outline");
+      expect(outline.query?.get("pattern")).toBeNull();
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("accept the names agents send by habit and clamp numbers", async () => {
+    const client = await stdioClient({ ...childEnv, CONTEXT7_EXPERIMENTAL: "1" });
+    try {
+      const alias = await sent(client, "grep-code", {
+        libraryId: "/vercel/next.js",
+        query: "Request failed",
+        fixed_strings: true,
+        version: "/vercel/next.js/v15.5.0",
+        limit: 900,
+        context: 25,
+        offset: "20",
+      });
+      expect(alias.query?.get("libraryId")).toBe("/vercel/next.js");
+      expect(alias.query?.get("version")).toBe("v15.5.0");
+      expect(alias.query?.get("pattern")).toBe("Request failed");
+      expect(alias.query?.get("fixed_strings")).toBe("true");
+      expect(alias.query?.get("head_limit")).toBe("500");
+      expect(alias.query?.get("context")).toBe("10");
+      expect(alias.query?.get("offset")).toBe("20");
+
+      // A one-word query is a pattern; several words are not grepped but corrected.
+      const word = await sent(client, "grep-code", {
+        libraryId: "/vercel/next.js",
+        query: "  useRouter  ",
+      });
+      expect(word.query?.get("pattern")).toBe("useRouter");
+      const words = await sent(client, "grep-code", {
+        libraryId: "/vercel/next.js",
+        query: "how does the router cache work",
+      });
+      expect(words.result.isError).toBe(true);
+      expect((words.result.content as { text: string }[])[0].text).toContain('Pass "pattern"');
+      expect(words.query).toBeUndefined();
+
+      const read = await sent(client, "read-code", {
+        libraryId: "/vercel/next.js",
+        path: "packages/next/src/client/router.ts#L10-L20",
+        offset: 1,
+      });
+      expect(read.query?.get("path")).toBe("packages/next/src/client/router.ts#L10-L20");
+
+      const symbol = await sent(client, "find-symbol", {
+        libraryId: "/vercel/next.js",
+        operation: "references",
+        pattern: "useRouter",
+      });
+      expect(symbol.query?.get("pattern")).toBe("useRouter");
+
+      // Without an operation, find-symbol looks up the definition.
+      const bare = await sent(client, "find-symbol", {
+        libraryId: "/vercel/next.js",
+        name: "useRouter",
+      });
+      expect(bare.query?.get("operation")).toBe("definition");
+      expect(bare.query?.get("pattern")).toBe("useRouter");
+
+      // Usage errors are answered without a request.
+      const unknownType = await sent(client, "grep-code", {
+        libraryId: "/vercel/next.js",
+        pattern: "x",
+        type: "cobol",
+      });
+      expect(unknownType.result.isError).toBe(true);
+      expect(unknownType.query).toBeUndefined();
+      const noSymbol = await sent(client, "find-symbol", {
+        libraryId: "/vercel/next.js",
+        operation: "definition",
+      });
+      expect(noSymbol.result.isError).toBe(true);
+      expect(noSymbol.query).toBeUndefined();
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("answer 'still indexing' as a normal result and an API error as an error", async () => {
+    const client = await stdioClient({ ...childEnv, CONTEXT7_EXPERIMENTAL: "1" });
+    try {
+      const indexing = await client.callTool({
+        name: "grep-code",
+        arguments: { libraryId: "/vercel/next.js", pattern: CODE_INDEXING_QUERY },
+      });
+      expect(indexing.isError).toBeFalsy();
+      expect((indexing.content as { text: string }[])[0].text).toMatch(
+        /being indexed\..*do not wait: answer from query-docs now.*call grep-code once more/s
+      );
+
+      const noSource = await client.callTool({
+        name: "grep-code",
+        arguments: { libraryId: "/websites/x", pattern: CODE_NO_SOURCE_QUERY },
+      });
+      expect(noSource.isError).toBe(true);
+      expect((noSource.content as { text: string }[])[0].text).toContain("not available");
+
+      const gateway = await client.callTool({
+        name: "grep-code",
+        arguments: { libraryId: "/vercel/next.js", pattern: CODE_GATEWAY_QUERY },
+      });
+      expect(gateway.isError).toBe(true);
+      const gatewayText = (gateway.content as { text: string }[])[0].text;
+      expect(gatewayText).toContain("HTTP 502");
+      expect(gatewayText).toContain("answer from query-docs");
+      expect(gatewayText).not.toContain("try again later");
+
+      const badTag = await client.callTool({
+        name: "grep-code",
+        arguments: { libraryId: "/vercel/next.js", version: "v0", pattern: CODE_BAD_TAG_QUERY },
+      });
+      expect(badTag.isError).toBe(true);
+      const badTagText = (badTag.content as { text: string }[])[0].text;
+      expect(badTagText).toContain("Docs versions: v15.5.0.");
+      expect(badTagText).toContain("Call grep-code again with one of the docs versions");
+      expect(badTagText).not.toContain("Do not retry");
+    } finally {
+      await client.close();
+    }
   });
 });
